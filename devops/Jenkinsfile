@@ -1,0 +1,530 @@
+pipeline {
+    agent any
+    
+    environment {
+        ARDUINO_CLI_VERSION = '0.35.3'
+        PLATFORMIO_VERSION = '6.1.13'
+        DOCKER_REGISTRY = 'registry.arduino-platform.io'
+        SONAR_PROJECT_KEY = 'arduino-iot-platform'
+        SLACK_CHANNEL = '#arduino-builds'
+        METRICS_SERVER = 'metrics.arduino-platform.io'
+    }
+    
+    tools {
+        nodejs 'Node-18'
+        python 'Python-3.11'
+    }
+    
+    stages {
+        stage('Environment Setup') {
+            steps {
+                script {
+                    echo "🚀 Starting Arduino IoT DevOps Pipeline"
+                    sh '''
+                        echo "Build Number: ${BUILD_NUMBER}"
+                        echo "Branch: ${BRANCH_NAME}"
+                        echo "Commit: ${GIT_COMMIT}"
+                    '''
+                }
+                
+                // Install Arduino CLI
+                sh '''
+                    if [ ! -f /usr/local/bin/arduino-cli ]; then
+                        curl -fsSL https://raw.githubusercontent.com/arduino/arduino-cli/master/install.sh | sh
+                        sudo mv bin/arduino-cli /usr/local/bin/
+                    fi
+                    arduino-cli version
+                '''
+                
+                // Install PlatformIO
+                sh '''
+                    pip install --upgrade platformio==${PLATFORMIO_VERSION}
+                    pio --version
+                '''
+            }
+        }
+        
+        stage('Code Checkout') {
+            steps {
+                checkout scm
+                
+                // Git info for versioning
+                script {
+                    env.GIT_COMMIT_SHORT = sh(
+                        script: "git rev-parse --short HEAD",
+                        returnStdout: true
+                    ).trim()
+                    
+                    env.GIT_TAG = sh(
+                        script: "git describe --tags --always",
+                        returnStdout: true
+                    ).trim()
+                }
+            }
+        }
+        
+        stage('Dependency Installation') {
+            parallel {
+                stage('Arduino Libraries') {
+                    steps {
+                        sh '''
+                            arduino-cli core update-index
+                            arduino-cli core install arduino:avr
+                            arduino-cli core install esp32:esp32
+                            arduino-cli core install arduino:samd
+                            
+                            # Install libraries from requirements.txt
+                            while IFS= read -r lib; do
+                                arduino-cli lib install "$lib"
+                            done < arduino-libraries.txt
+                        '''
+                    }
+                }
+                
+                stage('NPM Dependencies') {
+                    when {
+                        expression { fileExists('react-dashboard/package.json') }
+                    }
+                    steps {
+                        dir('react-dashboard') {
+                            sh '''
+                                npm ci
+                                npm audit fix --force || true
+                            '''
+                        }
+                    }
+                }
+                
+                stage('Python Dependencies') {
+                    steps {
+                        sh '''
+                            python -m venv venv
+                            . venv/bin/activate
+                            pip install -r requirements.txt
+                        '''
+                    }
+                }
+            }
+        }
+        
+        stage('Code Quality Analysis') {
+            parallel {
+                stage('Static Analysis - C++') {
+                    steps {
+                        sh '''
+                            # Cppcheck for C++ code
+                            cppcheck --enable=all \
+                                     --inconclusive \
+                                     --xml \
+                                     --xml-version=2 \
+                                     src/ 2> cppcheck.xml
+                            
+                            # PVS-Studio analysis
+                            pvs-studio-analyzer analyze \
+                                -o project.log \
+                                -j8
+                        '''
+                        
+                        recordIssues(
+                            enabledForFailure: true,
+                            tools: [
+                                cppCheck(pattern: 'cppcheck.xml')
+                            ]
+                        )
+                    }
+                }
+                
+                stage('ESLint - JavaScript') {
+                    when {
+                        expression { fileExists('react-dashboard/package.json') }
+                    }
+                    steps {
+                        dir('react-dashboard') {
+                            sh '''
+                                npm run lint -- --format json -o eslint-report.json || true
+                            '''
+                            
+                            recordIssues(
+                                enabledForFailure: true,
+                                tools: [
+                                    esLint(pattern: 'eslint-report.json')
+                                ]
+                            )
+                        }
+                    }
+                }
+                
+                stage('Security Scan') {
+                    steps {
+                        sh '''
+                            # Trivy security scan
+                            trivy fs --severity HIGH,CRITICAL \
+                                    --format json \
+                                    --output trivy-report.json \
+                                    .
+                            
+                            # OWASP dependency check
+                            dependency-check.sh \
+                                --scan . \
+                                --format JSON \
+                                --out dependency-check-report.json
+                        '''
+                    }
+                }
+            }
+        }
+        
+        stage('Compilation Matrix') {
+            matrix {
+                axes {
+                    axis {
+                        name 'BOARD'
+                        values 'uno', 'mega', 'nano', 'esp32', 'esp8266'
+                    }
+                    axis {
+                        name 'EXAMPLE'
+                        values 'blink', 'sensor', 'wifi', 'mqtt', 'cloud'
+                    }
+                }
+                
+                stages {
+                    stage('Compile') {
+                        steps {
+                            script {
+                                def fqbn = getBoardFQBN(env.BOARD)
+                                def sketchPath = "examples/${env.EXAMPLE}/${env.EXAMPLE}.ino"
+                                
+                                if (fileExists(sketchPath)) {
+                                    sh """
+                                        arduino-cli compile \
+                                            --fqbn ${fqbn} \
+                                            --warnings all \
+                                            --export-binaries \
+                                            ${sketchPath}
+                                    """
+                                    
+                                    // Archive the binary
+                                    archiveArtifacts artifacts: "**/build/**/*.hex", 
+                                                   fingerprint: true
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        
+        stage('Testing Suite') {
+            parallel {
+                stage('Unit Tests') {
+                    steps {
+                        sh '''
+                            # PlatformIO unit tests
+                            pio test -e native
+                            
+                            # Arduino test runner
+                            cd test/unit
+                            for test in *.cpp; do
+                                g++ -o "${test%.cpp}" "$test" -lgtest -lpthread
+                                "./${test%.cpp}" --gtest_output=xml:${test%.cpp}.xml
+                            done
+                        '''
+                        
+                        junit 'test/unit/*.xml'
+                    }
+                }
+                
+                stage('Integration Tests') {
+                    steps {
+                        sh '''
+                            # Hardware-in-the-loop tests
+                            python test/integration/run_tests.py \
+                                --board ${BOARD} \
+                                --port /dev/ttyUSB0 \
+                                --junit-xml integration-results.xml
+                        '''
+                        
+                        junit 'integration-results.xml'
+                    }
+                }
+                
+                stage('React Tests') {
+                    when {
+                        expression { fileExists('react-dashboard/package.json') }
+                    }
+                    steps {
+                        dir('react-dashboard') {
+                            sh '''
+                                npm run test:ci -- --coverage
+                            '''
+                            
+                            publishHTML([
+                                allowMissing: false,
+                                alwaysLinkToLastBuild: true,
+                                keepAll: true,
+                                reportDir: 'coverage',
+                                reportFiles: 'index.html',
+                                reportName: 'Coverage Report'
+                            ])
+                        }
+                    }
+                }
+                
+                stage('Performance Tests') {
+                    steps {
+                        sh '''
+                            # Load testing with K6
+                            k6 run \
+                                --out json=k6-results.json \
+                                test/performance/load-test.js
+                            
+                            # Memory profiling
+                            valgrind --leak-check=full \
+                                    --xml=yes \
+                                    --xml-file=valgrind.xml \
+                                    ./build/test_app
+                        '''
+                    }
+                }
+            }
+        }
+        
+        stage('Build Docker Images') {
+            parallel {
+                stage('Arduino Simulator') {
+                    steps {
+                        script {
+                            docker.build(
+                                "${DOCKER_REGISTRY}/arduino-simulator:${env.GIT_COMMIT_SHORT}",
+                                "-f docker/simulator/Dockerfile ."
+                            )
+                        }
+                    }
+                }
+                
+                stage('Dashboard') {
+                    when {
+                        expression { fileExists('react-dashboard/Dockerfile') }
+                    }
+                    steps {
+                        script {
+                            docker.build(
+                                "${DOCKER_REGISTRY}/dashboard:${env.GIT_COMMIT_SHORT}",
+                                "-f react-dashboard/Dockerfile react-dashboard/"
+                            )
+                        }
+                    }
+                }
+                
+                stage('MQTT Broker') {
+                    steps {
+                        script {
+                            docker.build(
+                                "${DOCKER_REGISTRY}/mqtt-broker:${env.GIT_COMMIT_SHORT}",
+                                "-f docker/mqtt/Dockerfile ."
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        
+        stage('Deploy to Kubernetes') {
+            when {
+                branch 'main'
+            }
+            steps {
+                script {
+                    // Deploy using Helm
+                    sh """
+                        helm upgrade --install arduino-platform \
+                            ./helm-charts/arduino-platform \
+                            --namespace arduino \
+                            --create-namespace \
+                            --set image.tag=${env.GIT_COMMIT_SHORT} \
+                            --set ingress.host=arduino.platform.io \
+                            --wait \
+                            --timeout 10m
+                    """
+                    
+                    // Run smoke tests
+                    sh '''
+                        kubectl run smoke-test \
+                            --image=curlimages/curl \
+                            --rm -i --restart=Never \
+                            -- curl http://arduino-platform:8080/health
+                    '''
+                }
+            }
+        }
+        
+        stage('OTA Firmware Deploy') {
+            when {
+                branch 'main'
+                expression { env.DEPLOY_OTA == 'true' }
+            }
+            steps {
+                script {
+                    // Deploy firmware OTA
+                    sh """
+                        python scripts/ota_deploy.py \
+                            --firmware build/firmware.bin \
+                            --devices devices.json \
+                            --version ${env.GIT_TAG} \
+                            --rollout-percentage 10 \
+                            --monitoring-time 3600
+                    """
+                }
+            }
+        }
+        
+        stage('Documentation Generation') {
+            steps {
+                sh '''
+                    # Generate Doxygen documentation
+                    doxygen Doxyfile
+                    
+                    # Generate API documentation
+                    npx @redocly/openapi-cli build-docs api/openapi.yaml
+                    
+                    # Generate MkDocs
+                    mkdocs build
+                '''
+                
+                publishHTML([
+                    allowMissing: false,
+                    alwaysLinkToLastBuild: true,
+                    keepAll: true,
+                    reportDir: 'site',
+                    reportFiles: 'index.html',
+                    reportName: 'Documentation'
+                ])
+            }
+        }
+        
+        stage('Metrics & Monitoring') {
+            steps {
+                script {
+                    // Send metrics to monitoring system
+                    sh """
+                        curl -X POST ${METRICS_SERVER}/metrics \
+                            -H 'Content-Type: application/json' \
+                            -d '{
+                                "build": "${BUILD_NUMBER}",
+                                "branch": "${BRANCH_NAME}",
+                                "commit": "${GIT_COMMIT_SHORT}",
+                                "status": "success",
+                                "duration": "${currentBuild.durationString}",
+                                "timestamp": "${currentBuild.startTimeInMillis}"
+                            }'
+                    """
+                }
+            }
+        }
+    }
+    
+    post {
+        always {
+            // Cleanup
+            sh '''
+                docker system prune -f || true
+                rm -rf venv || true
+            '''
+            
+            // Archive artifacts
+            archiveArtifacts artifacts: '''
+                build/**/*.hex,
+                build/**/*.bin,
+                reports/**/*,
+                coverage/**/*
+            ''', allowEmptyArchive: true
+            
+            // Publish test results
+            junit '**/test-results/**/*.xml'
+        }
+        
+        success {
+            script {
+                // Slack notification
+                slackSend(
+                    channel: env.SLACK_CHANNEL,
+                    color: 'good',
+                    message: """
+                        ✅ Build Successful!
+                        Job: ${env.JOB_NAME}
+                        Build: ${env.BUILD_NUMBER}
+                        Branch: ${env.BRANCH_NAME}
+                        Duration: ${currentBuild.durationString}
+                    """
+                )
+                
+                // Trigger deployment pipeline
+                if (env.BRANCH_NAME == 'main') {
+                    build job: 'arduino-deploy-production',
+                          parameters: [
+                              string(name: 'VERSION', value: env.GIT_TAG),
+                              string(name: 'COMMIT', value: env.GIT_COMMIT_SHORT)
+                          ],
+                          wait: false
+                }
+            }
+        }
+        
+        failure {
+            script {
+                // Slack notification
+                slackSend(
+                    channel: env.SLACK_CHANNEL,
+                    color: 'danger',
+                    message: """
+                        ❌ Build Failed!
+                        Job: ${env.JOB_NAME}
+                        Build: ${env.BUILD_NUMBER}
+                        Branch: ${env.BRANCH_NAME}
+                        Check: ${env.BUILD_URL}
+                    """
+                )
+                
+                // Create GitHub issue
+                sh """
+                    gh issue create \
+                        --title "Build Failed: ${env.JOB_NAME} #${env.BUILD_NUMBER}" \
+                        --body "Build failed on branch ${env.BRANCH_NAME}" \
+                        --label "build-failure,automated"
+                """
+            }
+        }
+        
+        unstable {
+            script {
+                slackSend(
+                    channel: env.SLACK_CHANNEL,
+                    color: 'warning',
+                    message: """
+                        ⚠️ Build Unstable
+                        Job: ${env.JOB_NAME}
+                        Build: ${env.BUILD_NUMBER}
+                        Some tests failed
+                    """
+                )
+            }
+        }
+    }
+}
+
+def getBoardFQBN(board) {
+    switch(board) {
+        case 'uno':
+            return 'arduino:avr:uno'
+        case 'mega':
+            return 'arduino:avr:mega'
+        case 'nano':
+            return 'arduino:avr:nano'
+        case 'esp32':
+            return 'esp32:esp32:esp32'
+        case 'esp8266':
+            return 'esp8266:esp8266:nodemcuv2'
+        default:
+            return 'arduino:avr:uno'
+    }
+}
